@@ -470,8 +470,7 @@ class TestEndpointDiscovery(unittest.TestCase):
         from lib.audio_capture import ble
         found = self.run_with(self.remotes(), ble.discover_voice_endpoints)
         self.assertEqual(
-            (found["control_handle"], found["audio_handle"], found["status_handle"]),
-            ("0x003d", "0x003f", "0x0042"))
+            (found["audio_handle"], found["status_handle"]), ("0x003f", "0x0042"))
 
     def test_address_picks_the_remote(self):
         from lib.audio_capture import ble
@@ -482,16 +481,15 @@ class TestEndpointDiscovery(unittest.TestCase):
             self.assertIsNone(
                 self.run_with(self.remotes(), lambda: ble.discover_voice_endpoints(address)))
 
-    def test_start_notify_waits_for_the_answer(self):
+    def test_start_notify_leaves_before_the_answer(self):
         from unittest import mock
         from lib.audio_capture import ble
-        for code, err, ready in ((0, b"", True),
-                                 (1, b"Error org.bluez.Error.InProgress: In Progress", True),
-                                 (1, b"Error org.bluez.Error.Failed: Not connected", False)):
-            run = mock.Mock(return_value=mock.Mock(returncode=code, stderr=err))
+        for code in (0, 1):
+            run = mock.Mock(return_value=mock.Mock(returncode=code))
             with mock.patch("lib.audio_capture.ble.subprocess.run", run):
-                self.assertEqual(ble._start_notify("/x"), ready)
-            self.assertIn("--print-reply", run.call_args[0][0])
+                self.assertEqual(ble._start_notify("/x"), code == 0)
+            # Waiting would end the subscription, see _start_notify().
+            self.assertNotIn("--print-reply", run.call_args[0][0])
 
 
 class TestSilenceDetector(unittest.TestCase):

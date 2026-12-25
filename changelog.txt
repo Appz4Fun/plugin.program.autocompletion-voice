@@ -4,8 +4,7 @@ v3.0.1-beta.4 (2026-12-24) — UNTESTED, for SHIELD-remote testing
 - New setting: Voice remote MAC (blank = auto-detect the first remote
   exposing the voice service) — use it when multiple remotes are paired
 - The UR02 keeps its handles: discovery finds the ones that were hardcoded
-- Setup is retried when BlueZ refuses to turn on mic notifications, instead
-  of reporting success and never hearing the button
+- Setup is retried when the request to turn on mic notifications can't be sent
 
 v3.0.1-beta.3 (2026-07-18)
 - Tap mic to start, tap again to stop (remote-native toggle); silence

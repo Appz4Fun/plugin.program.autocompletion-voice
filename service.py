@@ -58,8 +58,8 @@ class VoiceService(object):
         self._stt_provider = None
         self._mic_button = None
         self._ble_control_char_path = None
-        # ATT value handles matched in btmon output; discovered per remote in
-        # _start_ble_monitor, seeded with the UR02 defaults as a fallback.
+        # ATT value handles matched in btmon output: the UR02's until
+        # _start_ble_monitor discovers those of the remote in use.
         from lib.audio_capture.ble import ATT_HANDLE_STATUS, ATT_HANDLE_AUDIO
 
         self._status_handle = ATT_HANDLE_STATUS

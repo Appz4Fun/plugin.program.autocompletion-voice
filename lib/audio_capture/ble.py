@@ -46,13 +46,10 @@ VOICE_CONTROL_UUID = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
 VOICE_DATA_UUID = "ab5e0003-5a21-4f05-bc7d-af01f617b664"
 VOICE_STATUS_UUID = "ab5e0004-5a21-4f05-bc7d-af01f617b664"
 
-# Default ATT value handles, from the UR02 btmon HCI capture. Used only as a
-# fallback when live discovery fails; normally the handles are discovered per
-# device (see discover_voice_endpoints) so other ATVV remotes — e.g. the
-# NVIDIA SHIELD remote — work without hardcoding their handles.
+# The UR02's ATT value handles, from a btmon HCI capture: the defaults until
+# discover_voice_endpoints() finds the ones of the remote in use.
 ATT_HANDLE_AUDIO = "0x003f"  # voice data notifications
 ATT_HANDLE_STATUS = "0x0042"  # mic button press/release
-ATT_HANDLE_CONTROL = "0x003d"  # MIC_OPEN / MIC_CLOSE / GET_CAPS writes
 
 BLE_SAMPLE_RATE = 8000
 BLE_SAMPLE_WIDTH = 2
@@ -176,7 +173,6 @@ def discover_voice_endpoints(device_address=None):
             return {
                 "device": dev,
                 "control_path": umap[control],
-                "control_handle": _char_value_handle(umap[control]),
                 "audio_path": umap[audio],
                 "audio_handle": _char_value_handle(umap[audio]),
                 "status_path": umap[status],
@@ -187,35 +183,28 @@ def discover_voice_endpoints(device_address=None):
 
 def _start_notify(char_path):
     # type: (str) -> bool
-    """Call StartNotify on a GATT characteristic via dbus-send.
+    """Ask BlueZ to turn on notifications for a characteristic, via dbus-send.
 
-    Returns True only if notifications are actually enabled. A nonzero
-    dbus-send exit means the call failed — except the benign case where the
-    characteristic is already notifying (BlueZ reports InProgress / "Already
-    notifying"), which is treated as success.
+    True means the request was sent, not that BlueZ accepted it. Don't wait for
+    the answer with --print-reply: BlueZ ties the subscription to the caller, so
+    a dbus-send that exits after it is granted takes it down again. Exiting
+    right away is what keeps the UR02's notifications on.
     """
     try:
         proc = subprocess.run(
             [
                 "dbus-send",
                 "--system",
-                # Without this, dbus-send exits 0 before BlueZ has answered,
-                # so a refused StartNotify looks like a success.
-                "--print-reply",
                 "--type=method_call",
                 "--dest=org.bluez",
                 char_path,
                 "org.bluez.GattCharacteristic1.StartNotify",
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             timeout=5,
         )
-        if proc.returncode == 0:
-            return True
-        err = (proc.stderr or b"").decode("utf-8", "replace").lower()
-        # Already-subscribed is fine — notifications are on regardless.
-        return "notifying" in err or "inprogress" in err
+        return proc.returncode == 0
     except Exception:
         return False
 
