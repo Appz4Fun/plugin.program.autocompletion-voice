@@ -103,6 +103,6 @@ msgctxt "#32115"
 msgid "Audio source"
 msgstr ""
 
-msgctxt "#32116"
+msgctxt "#32125"
 msgid "Voice remote MAC (blank = auto-detect)"
 msgstr "MAC del mando de voz (vacío = automático)"
