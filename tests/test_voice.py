@@ -416,6 +416,81 @@ class TestBtmonAndPushToTalk(Base):
         svc._dispatch_notification("0x003f", "00" * 20)
         self.assertEqual(self.events, ["audio:20"])
 
+    def test_discovered_handles_replace_the_ur02_ones(self):
+        svc = self.make_service()
+        svc._status_handle, svc._audio_handle = "0x0051", "0x004e"
+        svc._ignore_audio_until = time.time() + 3
+        for handle in ("0x0042", "0x003f"):
+            svc._dispatch_notification(handle, "08")
+        self.assertEqual(self.events, [])
+        svc._dispatch_notification("0x0051", "08")
+        svc._dispatch_notification("0x004e", "00" * 20)
+        self.assertEqual(self.events, ["start", "audio:20"])
+
+    def test_backend_is_set_only_once_notifications_are_on(self):
+        import service
+        from unittest import mock
+        endpoints = {k: "x" for k in ("device", "control_path", "audio_path", "status_path")}
+        endpoints.update(status_handle="0x0051", audio_handle="0x004e")
+        for ready in (False, True):
+            svc = service.VoiceService()
+            with mock.patch("lib.audio_capture._get_audio_source", return_value="ble"), \
+                    mock.patch("lib.audio_capture.ble.discover_voice_endpoints", return_value=endpoints), \
+                    mock.patch("lib.audio_capture.ble._start_notify", return_value=ready), \
+                    mock.patch("lib.audio_capture.ble._send_get_caps", return_value=True), \
+                    mock.patch("service.get_stt_provider"):
+                self.assertEqual(svc._start_ble_monitor(), ready)
+            self.assertEqual(svc._ble_backend is not None, ready)
+
+
+class TestEndpointDiscovery(unittest.TestCase):
+    UR02 = "/org/bluez/hci0/dev_A4_C1_38_00_00_01/service003b"
+    SHIELD = "/org/bluez/hci0/dev_00_04_4B_00_00_02/service004a"
+
+    def run_with(self, chars, call):
+        """Run call() with busctl reporting chars ({path: uuid})."""
+        from unittest import mock
+
+        def busctl(cmd, **kwargs):
+            out = "\n".join(chars) if cmd[1] == "tree" else 's "%s"' % chars[cmd[3]]
+            return mock.Mock(returncode=0, stdout=out.encode(), stderr=b"")
+
+        with mock.patch("lib.audio_capture.ble.subprocess.run", busctl):
+            return call()
+
+    def remotes(self):
+        from lib.audio_capture import ble
+        uuids = (ble.VOICE_CONTROL_UUID, ble.VOICE_DATA_UUID, ble.VOICE_STATUS_UUID)
+        chars = dict(zip((self.UR02 + c for c in ("/char003c", "/char003e", "/char0041")), uuids))
+        chars[self.UR02 + "/char0041/desc0043"] = "2902"
+        chars.update(zip((self.SHIELD + c for c in ("/char004b", "/char004d", "/char00ff")), uuids))
+        return chars
+
+    def test_ur02_handles_are_the_ones_that_were_hardcoded(self):
+        from lib.audio_capture import ble
+        found = self.run_with(self.remotes(), ble.discover_voice_endpoints)
+        self.assertEqual(
+            (found["audio_handle"], found["status_handle"]), ("0x003f", "0x0042"))
+
+    def test_address_picks_the_remote(self):
+        from lib.audio_capture import ble
+        for address in ("00:04:4B:00:00:02", "00-04-4b-00-00-02"):
+            found = self.run_with(self.remotes(), lambda: ble.discover_voice_endpoints(address))
+            self.assertEqual((found["audio_handle"], found["status_handle"]), ("0x004e", "0x0100"))
+        for address in ("00:04:4B", "00:04:4B:00:00:03"):
+            self.assertIsNone(
+                self.run_with(self.remotes(), lambda: ble.discover_voice_endpoints(address)))
+
+    def test_start_notify_leaves_before_the_answer(self):
+        from unittest import mock
+        from lib.audio_capture import ble
+        for code in (0, 1):
+            run = mock.Mock(return_value=mock.Mock(returncode=code))
+            with mock.patch("lib.audio_capture.ble.subprocess.run", run):
+                self.assertEqual(ble._start_notify("/x"), code == 0)
+            # Waiting would end the subscription, see _start_notify().
+            self.assertNotIn("--print-reply", run.call_args[0][0])
+
 
 class TestSilenceDetector(unittest.TestCase):
     def test_waits_for_speech_then_silence(self):

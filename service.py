@@ -57,6 +57,13 @@ class VoiceService(object):
         self._ble_backend = None
         self._stt_provider = None
         self._mic_button = None
+        self._ble_control_char_path = None
+        # ATT value handles matched in btmon output: the UR02's until
+        # _start_ble_monitor discovers those of the remote in use.
+        from lib.audio_capture.ble import ATT_HANDLE_STATUS, ATT_HANDLE_AUDIO
+
+        self._status_handle = ATT_HANDLE_STATUS
+        self._audio_handle = ATT_HANDLE_AUDIO
 
     def _get_state(self):
         with self._lock:
@@ -458,44 +465,69 @@ class VoiceService(object):
         try:
             from lib.audio_capture.ble import (
                 BLEAudioCapture,
-                _find_char_path,
+                discover_voice_endpoints,
                 _start_notify,
-                VOICE_STATUS_UUID,
-                VOICE_DATA_UUID,
-                VOICE_CONTROL_UUID,
+                _send_get_caps,
             )
 
-            self._ble_backend = BLEAudioCapture()
-            self._stt_provider = get_stt_provider()
-
-            # Find and enable notifications on status char (mic button)
-            status_path = _find_char_path(VOICE_STATUS_UUID)
-            if status_path is None:
+            # Optionally bind a specific remote by MAC when more than one
+            # ATVV remote is paired (e.g. UR02 vs SHIELD). Blank = auto-pick
+            # the first remote exposing the voice service.
+            addr = (xbmcaddon.Addon().getSetting("voice_device_address") or "").strip()
+            endpoints = discover_voice_endpoints(addr or None)
+            if endpoints is None:
                 xbmc.log(
-                    "Voice keyboard BLE: no status characteristic found",
+                    "Voice keyboard BLE: no ATVV voice remote found "
+                    "(is the remote connected?)",
                     xbmc.LOGWARNING,
                 )
                 return False
-            _start_notify(status_path)
 
-            # Find and enable notifications on audio data char
-            audio_path = _find_char_path(VOICE_DATA_UUID)
-            if audio_path:
-                _start_notify(audio_path)
+            # Handles are per-device; the btmon reader matches against these
+            # instead of hardcoded UR02 handles.
+            self._status_handle = endpoints["status_handle"]
+            self._audio_handle = endpoints["audio_handle"]
+            self._ble_control_char_path = endpoints["control_path"]
+            self._stt_provider = get_stt_provider()
+            xbmc.log(
+                "Voice keyboard BLE: bound {} (status={}, audio={})".format(
+                    endpoints["device"],
+                    endpoints["status_handle"],
+                    endpoints["audio_handle"],
+                ),
+                xbmc.LOGINFO,
+            )
 
-            # Find control char and pre-enable voice mode.
-            # Writing 0x01 at startup tells the remote the host is ready
-            # for voice data, so it enters voice mode immediately on button
-            # press instead of doing a quick press/release cycle.
-            control_path = _find_char_path(VOICE_CONTROL_UUID)
-            self._ble_control_char_path = control_path
-            if control_path:
-                from lib.audio_capture.ble import _send_get_caps
-
-                _send_get_caps(control_path)
+            # Enable notifications on status (mic button) and audio chars.
+            # If either fails, don't claim success — returning False keeps the
+            # caller's retry loop alive instead of silently going deaf.
+            status_ready = _start_notify(endpoints["status_path"])
+            audio_ready = _start_notify(endpoints["audio_path"])
+            if not (status_ready and audio_ready):
                 xbmc.log(
-                    "Voice keyboard BLE: sent ATVV GET_CAPS handshake",
-                    xbmc.LOGINFO,
+                    "Voice keyboard BLE: failed to enable notifications "
+                    "(status={}, audio={})".format(status_ready, audio_ready),
+                    xbmc.LOGWARNING,
+                )
+                return False
+
+            # Only now: _worker() takes a set backend to mean that the btmon
+            # reader feeds it, and the caller starts that reader on success.
+            self._ble_backend = BLEAudioCapture(
+                audio_handle=endpoints["audio_handle"]
+            )
+
+            # ATVV handshake — some firmwares require GET_CAPS before they
+            # honor MIC_OPEN; harmless on those that don't, so a failure here
+            # is only a warning and does not abort monitoring.
+            if _send_get_caps(endpoints["control_path"]):
+                xbmc.log(
+                    "Voice keyboard BLE: sent ATVV GET_CAPS handshake", xbmc.LOGINFO
+                )
+            else:
+                xbmc.log(
+                    "Voice keyboard BLE: GET_CAPS handshake failed (continuing)",
+                    xbmc.LOGWARNING,
                 )
 
             xbmc.log(
@@ -514,8 +546,8 @@ class VoiceService(object):
 
         btmon captures raw HCI traffic below the D-Bus layer, bypassing
         Kodi's GLib main loop. This shared process handles:
-        - Handle 0x0042 (status): mic button press/release detection
-        - Handle 0x003f (audio): voice data capture → fed to BLE backend
+        - status handle: mic button press/release detection
+        - audio handle: voice data capture → fed to BLE backend
         """
         self._btmon_proc = subprocess.Popen(
             ["btmon"],
@@ -542,14 +574,23 @@ class VoiceService(object):
     def _btmon_reader(self):
         """Read btmon output, detect mic button and capture audio data.
 
-        Unified reader for the single shared btmon process. Handles:
-        - Handle 0x0042 + Data[1]: 08/ff → mic button press → _on_ble_voice_start()
-        - Handle 0x0042 + Data[1]: 00 → button released → stop capture (push-to-talk)
-        - Handle 0x003f + Data[N]: hex → audio data → BLE backend feed
+        Unified reader for the single shared btmon process. Matches the
+        per-remote value handles discovered in _start_ble_monitor:
+        - status handle + Data[1]: 08/ff → mic button press → _on_ble_voice_start()
+        - status handle + Data[1]: 00 → button released → stop capture (push-to-talk)
+        - audio handle + Data[N]: hex → audio data → BLE backend feed
 
-        Also auto-triggers voice start when audio data appears on 0x003f
-        while idle — this catches cases where the status notification (0x0042)
+        Also auto-triggers voice start when audio data appears on the audio
+        handle while idle — this catches cases where the status notification
         was too brief for btmon to capture.
+
+        Known limitation: matching is by ATT value handle only. ATT handles
+        are unique only within one peripheral's GATT database, so two paired
+        remotes of the SAME model (identical handles) could cross-trip this
+        reader even when voice_device_address binds one of them. Remotes of
+        different models (e.g. UR02 vs SHIELD) use different handles and are
+        unaffected. Full fix needs correlating each btmon packet to its ACL
+        connection/device; deferred until it can be tested with two remotes.
         """
         import re
 
@@ -599,7 +640,7 @@ class VoiceService(object):
     def _dispatch_notification(self, handle, hexdata):
         """Act on one GATT notification payload from btmon."""
         hexdata = hexdata.lower()
-        if handle == "0x0042":
+        if handle == self._status_handle:
             # Voice button (ATVV): 08 = START_SEARCH; clone firmwares (UR02)
             # retry with ff while waiting for MIC_OPEN.
             if hexdata in ("ff", "08"):
@@ -626,7 +667,7 @@ class VoiceService(object):
                                 _send_mic_close(self._ble_control_char_path)
                             except Exception:
                                 pass
-        elif handle == "0x003f":
+        elif handle == self._audio_handle:
             # Audio arriving while idle: the status notification was missed.
             if self._get_state() == self._STATE_IDLE and time.time() >= getattr(
                 self, "_ignore_audio_until", 0
