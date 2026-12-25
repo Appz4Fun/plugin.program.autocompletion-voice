@@ -96,7 +96,7 @@ def _scan_chars(device_address=None):
                 # whole component (incl. the "dev_" literal) to compare against
                 # path.upper() — otherwise the lowercase literal never matches.
                 device_component = "/dev_{}/".format(
-                    device_address.replace(":", "_")
+                    re.sub("[:-]", "_", device_address)
                 ).upper()
                 if device_component not in path.upper():
                     continue
@@ -199,6 +199,9 @@ def _start_notify(char_path):
             [
                 "dbus-send",
                 "--system",
+                # Without this, dbus-send exits 0 before BlueZ has answered,
+                # so a refused StartNotify looks like a success.
+                "--print-reply",
                 "--type=method_call",
                 "--dest=org.bluez",
                 char_path,

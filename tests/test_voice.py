@@ -443,6 +443,57 @@ class TestBtmonAndPushToTalk(Base):
             self.assertEqual(svc._ble_backend is not None, ready)
 
 
+class TestEndpointDiscovery(unittest.TestCase):
+    UR02 = "/org/bluez/hci0/dev_A4_C1_38_00_00_01/service003b"
+    SHIELD = "/org/bluez/hci0/dev_00_04_4B_00_00_02/service004a"
+
+    def run_with(self, chars, call):
+        """Run call() with busctl reporting chars ({path: uuid})."""
+        from unittest import mock
+
+        def busctl(cmd, **kwargs):
+            out = "\n".join(chars) if cmd[1] == "tree" else 's "%s"' % chars[cmd[3]]
+            return mock.Mock(returncode=0, stdout=out.encode(), stderr=b"")
+
+        with mock.patch("lib.audio_capture.ble.subprocess.run", busctl):
+            return call()
+
+    def remotes(self):
+        from lib.audio_capture import ble
+        uuids = (ble.VOICE_CONTROL_UUID, ble.VOICE_DATA_UUID, ble.VOICE_STATUS_UUID)
+        chars = dict(zip((self.UR02 + c for c in ("/char003c", "/char003e", "/char0041")), uuids))
+        chars[self.UR02 + "/char0041/desc0043"] = "2902"
+        chars.update(zip((self.SHIELD + c for c in ("/char004b", "/char004d", "/char00ff")), uuids))
+        return chars
+
+    def test_ur02_handles_are_the_ones_that_were_hardcoded(self):
+        from lib.audio_capture import ble
+        found = self.run_with(self.remotes(), ble.discover_voice_endpoints)
+        self.assertEqual(
+            (found["control_handle"], found["audio_handle"], found["status_handle"]),
+            ("0x003d", "0x003f", "0x0042"))
+
+    def test_address_picks_the_remote(self):
+        from lib.audio_capture import ble
+        for address in ("00:04:4B:00:00:02", "00-04-4b-00-00-02"):
+            found = self.run_with(self.remotes(), lambda: ble.discover_voice_endpoints(address))
+            self.assertEqual((found["audio_handle"], found["status_handle"]), ("0x004e", "0x0100"))
+        for address in ("00:04:4B", "00:04:4B:00:00:03"):
+            self.assertIsNone(
+                self.run_with(self.remotes(), lambda: ble.discover_voice_endpoints(address)))
+
+    def test_start_notify_waits_for_the_answer(self):
+        from unittest import mock
+        from lib.audio_capture import ble
+        for code, err, ready in ((0, b"", True),
+                                 (1, b"Error org.bluez.Error.InProgress: In Progress", True),
+                                 (1, b"Error org.bluez.Error.Failed: Not connected", False)):
+            run = mock.Mock(return_value=mock.Mock(returncode=code, stderr=err))
+            with mock.patch("lib.audio_capture.ble.subprocess.run", run):
+                self.assertEqual(ble._start_notify("/x"), ready)
+            self.assertIn("--print-reply", run.call_args[0][0])
+
+
 class TestSilenceDetector(unittest.TestCase):
     def test_waits_for_speech_then_silence(self):
         from lib.audio_capture.silence import SilenceDetector
